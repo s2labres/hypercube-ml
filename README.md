@@ -179,6 +179,9 @@ window separately, pass `time_granularity` (`"daily"`, `"weekly"`, `"monthly"` o
 
 To reproduce the results in the original paper, refer to `experiments/reproduce_results.md`.
 
+The data used by the experiments, `hypercube_experiment_data.tar.gz`, is in the same
+[folder as the Hypercube dataset](https://liveuclac-my.sharepoint.com/:f:/g/personal/ucacier_ucl_ac_uk/IgDzMmmiN5p9TKbxnEKQXil-AYUPiXFrWDpeJZlawtm0jnQ?e=P9ybkn).
+
 ## 📧 Contact
 
 For questions regarding the status of this research or this repository, please contact Dr Mario D'Onghia at m.donghia@ucl.ac.uk.

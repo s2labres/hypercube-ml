@@ -56,6 +56,18 @@ class SetEvaluationTests(TemporaryDirectoryTest):
         self.assertEqual(len(entry["f1"]), 12)
         self.assertGreater(entry["aut"], 0.9)
 
+    def test_vtt_date_key(self) -> None:
+        path = os.path.join(self.root, "meta.json")
+        cases = [({"comb_date": "2014-01-01"}, "comb_date"),
+                 ({"dex_date": "2014-01-01"}, "dex_date")]
+        for entry, expected in cases:
+            with self.subTest(expected=expected):
+                save_json(path, {"a": entry})
+
+                date_type = vtt_evaluate.date_type_of(path, "transcendent")
+
+                self.assertEqual(date_type, expected)
+
     def test_hcc_training_arguments(self) -> None:
         classifier, families = "HCC", "families.json"
 

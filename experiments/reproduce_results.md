@@ -7,6 +7,23 @@ the repository, in a Python 3.12 environment with the package installed
 Where a paper value differs from what the code does by default, `--published`
 restores what was done for the paper.
 
+### Data
+
+Download `hypercube_experiment_data.tar.gz` (11 GB, 75 GB extracted) from the
+[Hypercube dataset folder](https://liveuclac-my.sharepoint.com/:f:/g/personal/ucacier_ucl_ac_uk/IgDzMmmiN5p9TKbxnEKQXil-AYUPiXFrWDpeJZlawtm0jnQ?e=P9ybkn)
+and copy its `data` folder into the root of the repository:
+
+`tar -xzf hypercube_experiment_data.tar.gz`
+
+`cp -a hypercube_experiment_data/data .`
+
+The archive holds the datasets of the paper, so no sampling is needed. The
+sampling scripts are listed in the last section; do not run them on top of the
+downloaded data, as some overwrite it.
+
+Table V also needs the full AndroZoo list, `latest_with-added-date.csv`, which
+is not in the archive. Get it from AndroZoo and place it in `data/`.
+
 To check that the code runs without the real data, generate a synthetic data
 directory. Its results mean nothing.
 
@@ -14,16 +31,15 @@ directory. Its results mean nothing.
 
 ### Timestamps (Section IV)
 
-Figure 3 (resample first to rebuild the datasets, which overwrites them):
-
-`python -m experiments.timestamps.experiment_1.dataset_sampler`
-
+Figure 3:
 `python -m experiments.timestamps.experiment_1.figure_3_generator`
 
-Tables II and III:
+Table II (create the output folder first):
+`mkdir -p experiment_outputs/timestamps`
 
 `python -m experiments.timestamps.experiment_2.table_2_generator`
 
+Table III:
 `python -m experiments.timestamps.experiment_2.table_3_generator`
 
 ### Temporal luck (Sections II and V)
@@ -48,51 +64,57 @@ positive rate, so results computed by earlier versions must be recomputed.
 
 ### App markets (Section VI)
 
-Sample the hashes (this overwrites `data/app_markets/shas`), then extract the
-features of the sampled apps into
-`data/app_markets/datasets/{configuration}/{train|test}_compressed_*`.
-
-`python -m experiments.markets.generate_datasets data/latest_with-added-date.csv`
-
 Table V:
 `python -m experiments.markets.table_5_generator`
 
 Table VI:
 
-`python -m experiments.markets.evaluate_all_scenarios DrebinSVM DeepDrebin HCC RAMDA MalScan`
+`python -m experiments.markets.evaluate_all_scenarios DrebinSVM DeepDrebin HCC RAMDA MalScan --azoo-csv data/app_markets/androzoo_subset.csv`
 
 `python -m experiments.markets.table_6_generator`
 
-By default apps are labelled with VTT=2 and apps listed both on GooglePlay and
-on a third-party market (Anzhi, AppChina) are excluded. With `--published`,
-they are kept when sampling, and evaluation uses VTT=4 and 5 HCC epochs.
+In the sample lists of the paper every malware has at least 4 detections, so
+labelling them with VTT=2 (default) or VTT=4 is the same. `--published` also
+trains HCC for 5 epochs instead of 40.
 
 ### VirusTotal threshold (Section VII)
 
-`python -m experiments.vtt.dataset_sampler`
-
-Extract the features of the sampled apps and list them in a manifest:
-
-```json
-{"apigraph/2": [["features_dir_v1", "data/vtt/apigraph_vtt2_v1_meta.json"]]}
-```
-
-Figure 6: `python -m experiments.vtt.evaluate manifest.json`
+Figure 6:
+`python -m experiments.vtt.evaluate data/vtt/manifest.json`
 
 ### Dataset size (Section VIII)
 
-The population is a JSON with a `sha256`, `gp_date` and `vt_detection` per app.
+Table VII and Figure 7:
+`python -m experiments.sampling.evaluate data/sampling/manifest.json`
 
+`--published` trains HCC for 20 epochs instead of 40. Use `--date-type added`
+for datasets that are not only from GooglePlay.
+
+### Sampling new datasets
+
+These scripts need the AndroZoo list, except the last one.
+
+Transcendent (Figure 3), overwriting `data/timestamps/experiment_1`:
+`python -m experiments.timestamps.experiment_1.dataset_sampler`
+
+App markets, overwriting `data/app_markets/shas`:
+`python -m experiments.markets.generate_datasets data/latest_with-added-date.csv`
+
+Apps listed both on GooglePlay and on a third-party market (Anzhi, AppChina)
+are excluded, unless `--published` is passed.
+
+VTT datasets:
+`python -m experiments.vtt.dataset_sampler`
+
+Dataset size:
 `python -m experiments.sampling.dataset_sampler data/unified_gp_metadata.json`
 
-Table VII and Figure 7, with a manifest such as
-`{"stas": [["features_dir_v1", "meta_v1.json"]], "dada": [...]}`:
-
-`python -m experiments.sampling.evaluate manifest.json`
-
-Use `--date-type added` for datasets that are not only from GooglePlay.
-
 Exact results require the released hashes.
+
+After sampling, extract the features of the new apps and list them in a
+manifest such as
+`{"apigraph/2": [["features_dir_v1", "meta_v1.json"]]}` (VTT) or
+`{"stas": [["features_dir_v1", "meta_v1.json"]]}` (dataset size).
 
 To build the meta file of an existing features file:
 `python -m experiments.make_meta features.json data/latest_with-added-date.csv meta.json`

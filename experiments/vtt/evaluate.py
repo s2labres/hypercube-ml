@@ -5,7 +5,12 @@ import numpy as np
 
 from hypercube.temporal_luck.aut import aut
 
-from experiments.common import plot_series, save_json, year_period
+from experiments.common import (
+    load_meta,
+    plot_series,
+    save_json,
+    year_period,
+)
 from experiments.sets_evaluation import (
     evaluate_set,
     load_manifest,
@@ -15,6 +20,15 @@ from experiments.sets_evaluation import (
 PERIODS = (year_period(2014), year_period(2015, 2018))
 SETTINGS = {"apigraph": "vt_first_submission_date",
             "transcendent": "dex_date"}
+
+
+def date_type_of(meta_path: str, dataset: str) -> str:
+    """
+    :return: "comb_date" for metas having it, as the resampled APIGraph sets
+        of the paper do, and the date key of the dataset otherwise.
+    """
+    first = next(iter(load_meta(meta_path).values()), {})
+    return "comb_date" if "comb_date" in first else SETTINGS[dataset]
 
 
 def summarise(runs: list[dict]) -> dict:
@@ -50,13 +64,15 @@ def main(argv: Optional[list[str]] = None) -> None:
         summaries = {}
         for label, sets in manifest.items():
             dataset, vtt = label.split("/")
-            settings = {"vtt": int(vtt), "hcc_epochs": None,
-                        "date_type": args.date_type or SETTINGS[dataset]}
-            runs = [
-                evaluate_set(args, classifier, sampled,
-                             f"{dataset}_vtt{vtt}_{index}", PERIODS, settings)
-                for index, sampled in enumerate(sets)
-            ]
+            runs = []
+            for index, sampled in enumerate(sets):
+                settings = {
+                    "vtt": int(vtt), "hcc_epochs": None,
+                    "date_type": (args.date_type
+                                  or date_type_of(sampled[1], dataset))}
+                runs.append(evaluate_set(
+                    args, classifier, sampled,
+                    f"{dataset}_vtt{vtt}_{index}", PERIODS, settings))
             summaries[label] = summarise(runs)
             figures.setdefault(dataset, {})[f"VTT={vtt}"] = (
                 summaries[label]["f1"], summaries[label]["f1_std"])
