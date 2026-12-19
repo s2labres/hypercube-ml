@@ -1,245 +1,136 @@
 import os
+import tempfile
 import unittest
 from datetime import date
-from unittest import mock
-from unittest.mock import call
+from unittest.mock import patch
 
-from android_malware_detectors.detectors.base.base_detector import BaseDetector
+from hypercube.temporal_luck import cli, evaluator, trainer
+from hypercube.temporal_luck.temporal_luck_evaluator import (
+    TemporalLuckEvaluator,
+)
+from hypercube.utils import get_model_class
 
-from hypercube.temporal_luck.temporal_luck_evaluator import TemporalLuckEvaluator
+MODULE = "hypercube.temporal_luck.temporal_luck_evaluator"
+RESULTS = {date(2022, 1, 1): {"f1": 1.0}, date(2022, 2, 1): {"f1": 0.5}}
+PERIOD = (date(2021, 1, 1), date(2022, 12, 31))
 
 
-class FakeHCC:
-    def __init__(self, _):
+class FakeClassifier:
+    trained: list = []
+
+    def __init__(self, directory: str) -> None:
+        self.directory = directory
+
+    def train(self, *args: object, **kwargs: object) -> None:
+        self.trained.append((self.directory, args, kwargs))
+
+    def save(self) -> None:
+        with open(os.path.join(self.directory, "model"), "w") as model:
+            model.write("model")
+
+    def load(self) -> None:
         pass
 
-    def train(self):
-        pass
-
-    def save(self):
-        pass
+    def evaluate_time_aware(self, *args: object) -> dict:
+        return RESULTS
 
 
-class FakeLogger:
-    def info(self):
-        pass
+def make_evaluator() -> TemporalLuckEvaluator:
+    luck = TemporalLuckEvaluator()
+    luck.register_dataset("data")
+    luck.register_meta_path("data", "meta.json")
+    luck.register_vtt("data", 4)
+    luck.register_date_type("data", "dex_date")
+    luck.register_classifier_class("fake", FakeClassifier)
+    luck.register_dataset_for_classifier("data", "fake", "features.json")
+    return luck
 
 
-class FakeClassifier1(BaseDetector):
-    def _train_preprocessing(self, dataset_dict, labels_dict, *args, **kwargs):
-        pass
-
-    def _test_preprocessing(self, dataset_dict, *args, **kwargs):
-        pass
-
-    def _train_classifier(self, dataset, labels, *args, **kwargs):
-        pass
-
-    def _predict(self, dataset, *args, **kwargs):
-        pass
-
-
-class FakeClassifier2(BaseDetector):
-    def _train_preprocessing(self, dataset_dict, labels_dict, *args, **kwargs):
-        pass
-
-    def _test_preprocessing(self, dataset_dict, *args, **kwargs):
-        pass
-
-    def _train_classifier(self, dataset, labels, *args, **kwargs):
-        pass
-
-    def _predict(self, dataset, *args, **kwargs):
-        pass
-
-
-class FakeClassifier3(BaseDetector):
-    def _train_preprocessing(self, dataset_dict, labels_dict, *args, **kwargs):
-        pass
-
-    def _test_preprocessing(self, dataset_dict, *args, **kwargs):
-        pass
-
-    def _train_classifier(self, dataset, labels, *args, **kwargs):
-        pass
-
-    def _predict(self, dataset, *args, **kwargs):
-        pass
-
-
+@patch(f"{MODULE}.get_labels_from_meta", return_value={"a": 1})
+@patch(f"{MODULE}.get_shas_in_time_frame", return_value=["a"])
+@patch(f"{MODULE}.divide_samples_by_date", return_value={})
 class TemporalLuckEvaluatorTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        cls.classifiers_list = ["FakeClassifier1", "FakeClassifier2"]
-        cls.dataset_names = ["fake_dataset_1", "fake_dataset_2"]
-        cls.meta_files_paths_list = ["fake_dataset_1_meta", "fake_dataset_2_meta"]
-        cls.dataset_paths_list = ["fake_dataset_1_classifier_1_feats", "fake_dataset_2_classifier_1_feats",
-                                  "fake_dataset_1_classifier_2_feats", "fake_dataset_2_classifier_2_feats"]
-        cls.vtts = [4, 15]
-        cls.date_types = ["dex_date", "vtt_date"]
-        cls.families = "fake_family_dict"
+    def setUp(self) -> None:
+        FakeClassifier.trained = []
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = directory.name
 
-        cls.temporal_luck_evaluator = TemporalLuckEvaluator()
-        for classifier, classifier_class in zip(cls.classifiers_list,
-                                                [FakeClassifier1, FakeClassifier2, FakeClassifier3]):
-            cls.temporal_luck_evaluator.register_classifier_class(classifier, classifier_class)
+    def test_train_all_trains_each_window_once(self, *mocks: object) -> None:
+        luck = make_evaluator()
+        arguments = (*PERIOD, 12, 12, "monthly", 1, self.root)
 
-        for dataset_name in cls.dataset_names:
-            cls.temporal_luck_evaluator.register_dataset(dataset_name)
+        luck.train_all(*arguments)
+        luck.train_all(*arguments)
 
-        for dataset_name, dataset_meta_path in zip(cls.dataset_names, cls.meta_files_paths_list):
-            cls.temporal_luck_evaluator.register_meta_path(dataset_name, dataset_meta_path)
+        expected = os.path.join(
+            self.root, "fake", "data", "2021-01-01-2021-12-31")
+        self.assertEqual([t[0] for t in FakeClassifier.trained], [expected])
 
-        for dataset_name, vtt in zip(cls.dataset_names, cls.vtts):
-            cls.temporal_luck_evaluator.register_vtt(dataset_name, vtt)
+    def test_evaluate_all_returns_split_auts(self, *mocks: object) -> None:
+        luck = make_evaluator()
 
-        for dataset_name, date_type in zip(cls.dataset_names, cls.date_types):
-            cls.temporal_luck_evaluator.register_date_type(dataset_name, date_type)
+        first = luck.evaluate_all(self.root, *PERIOD, self.root)
+        cached = luck.evaluate_all(self.root, *PERIOD, self.root)
 
-        cls.temporal_luck_evaluator.register_dataset_for_classifier(
-            cls.dataset_names[0], cls.classifiers_list[0], cls.dataset_paths_list[0]
-        )
-        cls.temporal_luck_evaluator.register_dataset_for_classifier(
-            cls.dataset_names[1], cls.classifiers_list[0], cls.dataset_paths_list[1]
-        )
-        cls.temporal_luck_evaluator.register_dataset_for_classifier(
-            cls.dataset_names[0], cls.classifiers_list[1], cls.dataset_paths_list[2]
-        )
-        cls.temporal_luck_evaluator.register_dataset_for_classifier(
-            cls.dataset_names[1], cls.classifiers_list[1], cls.dataset_paths_list[3]
-        )
+        self.assertEqual(first, {("fake", "data"): ([0.75], 0.75, 0.0)})
+        self.assertEqual(cached, first)
+        mocks[0].assert_called_once()
 
-    def test_train_all_classifiers(self):
-        save_dir = "root_fake_save_dir"
-        families = "fake_family_dict"
-        dataset_min_date, dataset_max_date = date(2020, 1, 1), date(2023, 12, 31)
-        training_window_length, test_window_length, time_granularity, time_granularity_value = 12, 12, "monthly", 1
-
-        with (mock.patch.object(self.temporal_luck_evaluator, "train_classifier") as train_classifier_mock,
-              mock.patch("hypercube.temporal_luck.temporal_luck_evaluator.os.makedirs") as make_dirs_mock):
-            self.temporal_luck_evaluator.train_all(dataset_min_date, dataset_max_date, training_window_length,
-                                                   test_window_length, time_granularity, time_granularity_value,
-                                                   save_dir, families, False)
-
-        expected_train_classifier_calls = [
-            call("FakeClassifier1", "fake_dataset_1", dataset_min_date, dataset_max_date, training_window_length,
-                 test_window_length, time_granularity, time_granularity_value,
-                 os.path.join(save_dir, "FakeClassifier1"), families, False),
-            call("FakeClassifier1", "fake_dataset_2", dataset_min_date, dataset_max_date, training_window_length,
-                 test_window_length, time_granularity, time_granularity_value,
-                 os.path.join(save_dir, "FakeClassifier1"), families, False),
-            call("FakeClassifier2", "fake_dataset_1", dataset_min_date, dataset_max_date, training_window_length,
-                 test_window_length, time_granularity, time_granularity_value,
-                 os.path.join(save_dir, "FakeClassifier2"), families, False),
-            call("FakeClassifier2", "fake_dataset_2", dataset_min_date, dataset_max_date, training_window_length,
-                 test_window_length, time_granularity, time_granularity_value,
-                 os.path.join(save_dir, "FakeClassifier2"), families, False)
+    def test_registration_errors(self, *mocks: object) -> None:
+        luck = make_evaluator()
+        cases = [
+            (KeyError, lambda: luck.register_vtt("other", 1)),
+            (KeyError, lambda: luck.register_dataset_for_classifier(
+                "data", "other", "path")),
+            (NotImplementedError,
+             lambda: luck.register_classifier_class("bad", object)),
         ]
+        for error, action in cases:
+            with self.subTest(error=error):
+                with self.assertRaises(error):
+                    action()
 
-        train_classifier_mock.assert_has_calls(expected_train_classifier_calls)
-        make_dirs_mock.assert_has_calls([call("root_fake_save_dir/FakeClassifier1", exist_ok=True),
-                                         call("root_fake_save_dir/FakeClassifier1", exist_ok=True),
-                                         call("root_fake_save_dir/FakeClassifier2", exist_ok=True),
-                                         call("root_fake_save_dir/FakeClassifier2", exist_ok=True),],)
-        self.assertEqual(train_classifier_mock.call_count, 4)
 
-    def test_train_classifier(self):
-        dataset_min_date, dataset_max_date = date(2020, 1, 1), date(2023, 12, 31)
-        training_window_length, test_window_length, time_granularity, time_granularity_value = 12, 12, "monthly", 1
-        root_model_save_path = "fake_save_dir"
-        families = "fake_family_dict"
+class CommandLineTests(unittest.TestCase):
+    ARGUMENTS = [
+        "DrebinSVM", "--datasets", "data", "--datasets-paths", "f.json",
+        "--meta-paths", "m.json", "--vtts", "4", "--date-types", "dex_date",
+        "--start-date", "2021-01-01", "--end-date", "2022-12-31",
+    ]
 
-        fake_labels = [{"fake_1": 1, "fake_2": 0}, {"fake_3": 2, "fake_4": 1}]
-        fake_shas = [["fake_1", "fake_2"], ["fake_3", "fake_4"]]
+    def test_build_evaluator(self) -> None:
+        args = cli.make_parser("test").parse_args(self.ARGUMENTS)
 
-        with (mock.patch("hypercube.temporal_luck.temporal_luck_evaluator.get_labels_from_meta",
-                         side_effect=fake_labels),
-              mock.patch("hypercube.temporal_luck.temporal_luck_evaluator.get_shas_in_time_frame",
-                         side_effect=fake_shas),
-              mock.patch("hypercube.temporal_luck.temporal_luck_evaluator.os.makedirs") as make_dirs_mock,
-              mock.patch("hypercube.temporal_luck.temporal_luck_evaluator.os.listdir",
-                         side_effect=[[], [], [1]]) as make_dirs_mock,
-              mock.patch("hypercube.temporal_luck.temporal_luck_evaluator.LoggerManager.get_logger",
-                         return_value=FakeLogger()),
-              mock.patch.object(FakeLogger, "info") as info_mock):
-            with (mock.patch.object(FakeClassifier1, "train") as train_method_mock,
-                  mock.patch.object(FakeClassifier1, "save") as save_method_mock):
-                self.temporal_luck_evaluator.train_classifier(
-                    self.classifiers_list[0], self.dataset_names[0], dataset_min_date, dataset_max_date,
-                    training_window_length, test_window_length, time_granularity, time_granularity_value,
-                    root_model_save_path, families, False
-                )
+        luck = cli.build_evaluator(args)
 
-        expected_train_method_calls = [
-            call(self.dataset_paths_list[0], fake_labels[0], samples_hashes_list=fake_shas[0],
-                 family_dict_path=families, compact_data=False),
-            call(self.dataset_paths_list[0], fake_labels[1], samples_hashes_list=fake_shas[1],
-                 family_dict_path=families, compact_data=False)
-        ]
-        expected_makedirs_calls = [call(f"fake_save_dir/{self.dataset_names[0]}/2020-01-01-2020-12-31"),
-                                   call(f"fake_save_dir/{self.dataset_names[0]}/2021-01-01-2021-12-31")]
+        self.assertEqual(
+            luck.classifier_to_dataset["DrebinSVM"], {"data": "f.json"})
 
-        train_method_mock.assert_has_calls(expected_train_method_calls, any_order=False)
-        make_dirs_mock.assert_has_calls(expected_makedirs_calls, any_order=False)
-        info_mock.assert_called_once_with("already trained --- skipping")
-        self.assertEqual(save_method_mock.call_count, 2)
+    def test_mismatched_argument_counts(self) -> None:
+        cases = [["--datasets-paths", "a", "b"], ["--vtts", "1", "2"]]
+        for extra in cases:
+            with self.subTest(extra=extra):
+                args = cli.make_parser("test").parse_args(
+                    self.ARGUMENTS + extra)
 
-    def test_evaluate_all(self):
-        classifiers_dir_path = "fake_classifiers_dir"
-        save_dir = "root_fake_save_dir"
-        dataset_min_date, dataset_max_date = date(2020, 1, 1), date(2023, 12, 31)
-        training_window_length, test_window_length, time_granularity, time_granularity_value = 12, 12, "monthly", 1
+                with self.assertRaises(ValueError):
+                    cli.build_evaluator(args)
 
-        with (mock.patch.object(self.temporal_luck_evaluator, "evaluate_classifier",
-                                side_effect=[{"a": 1}, {"b": 2}, {"c": 3}, {"d": 4}]) as evaluate_classifier_mock,
-              mock.patch("hypercube.temporal_luck.temporal_luck_evaluator.os.makedirs") as make_dirs_mock,
-              mock.patch("hypercube.temporal_luck.temporal_luck_evaluator.average_aut",
-                         side_effect=[(0.5, 0.01), (0.16, 0.03), (0.8, 0.02), (0.0, 0.01)]) as average_aut_mock,
-              mock.patch("hypercube.temporal_luck.temporal_luck_evaluator.print") as print_mock):
-            self.temporal_luck_evaluator.evaluate_all(
-                classifiers_dir_path, dataset_min_date, dataset_max_date, save_dir,
-                time_granularity, time_granularity_value, training_window_length, test_window_length
-            )
+    def test_entry_points(self) -> None:
+        cases = [(trainer, "train_all"), (evaluator, "evaluate_all")]
+        for module, method in cases:
+            with self.subTest(method=method):
+                with patch.object(module, "build_evaluator") as build_mock:
+                    module.main(self.ARGUMENTS)
 
-        expected_evaluate_classifier_calls = [
-            call("FakeClassifier1", "fake_classifiers_dir", "fake_dataset_1", dataset_min_date, dataset_max_date,
-                 time_granularity, time_granularity_value, training_window_length, test_window_length,
-                 os.path.join(save_dir, "FakeClassifier1"),),
-            call("FakeClassifier1", "fake_classifiers_dir", "fake_dataset_2", dataset_min_date, dataset_max_date,
-                 time_granularity, time_granularity_value, training_window_length, test_window_length,
-                 os.path.join(save_dir, "FakeClassifier1"),),
-            call("FakeClassifier2", "fake_classifiers_dir", "fake_dataset_1", dataset_min_date, dataset_max_date,
-                 time_granularity, time_granularity_value, training_window_length, test_window_length,
-                 os.path.join(save_dir, "FakeClassifier2"),),
-            call("FakeClassifier2", "fake_classifiers_dir", "fake_dataset_2", dataset_min_date, dataset_max_date,
-                 time_granularity, time_granularity_value, training_window_length, test_window_length,
-                 os.path.join(save_dir, "FakeClassifier2"),)
-        ]
+                getattr(build_mock.return_value, method).assert_called_once()
 
-        evaluate_classifier_mock.assert_has_calls(expected_evaluate_classifier_calls, any_order=True)
-        make_dirs_mock.assert_has_calls([call("root_fake_save_dir/FakeClassifier1", exist_ok=True),
-                                         call("root_fake_save_dir/FakeClassifier1", exist_ok=True),
-                                         call("root_fake_save_dir/FakeClassifier2", exist_ok=True),
-                                         call("root_fake_save_dir/FakeClassifier2", exist_ok=True), ],
-                                        any_order=True)
-        average_aut_mock.assert_has_calls(
-            [call({"a": 1}, "f1", dataset_min_date, dataset_max_date, time_granularity, test_window_length),
-             call({"b": 2}, "f1", dataset_min_date, dataset_max_date, time_granularity, test_window_length),
-             call({"c": 3}, "f1", dataset_min_date, dataset_max_date, time_granularity, test_window_length),
-             call({"d": 4}, "f1", dataset_min_date, dataset_max_date, time_granularity, test_window_length),],
-            any_order=True
-        )
-        print_mock.assert_has_calls([
-            call(f"Classifier: FakeClassifier1 - Dataset: fake_dataset_1 - [{dataset_min_date}-{dataset_max_date}]"
-                 f"A-AUT 0.5 (0.01)"),
-            call(f"Classifier: FakeClassifier1 - Dataset: fake_dataset_2 - [{dataset_min_date}-{dataset_max_date}]"
-                 f"A-AUT 0.16 (0.03)"),
-            call(f"Classifier: FakeClassifier2 - Dataset: fake_dataset_1 - [{dataset_min_date}-{dataset_max_date}]"
-                 f"A-AUT 0.8 (0.02)"),
-            call(f"Classifier: FakeClassifier2 - Dataset: fake_dataset_2 - [{dataset_min_date}-{dataset_max_date}]"
-                 f"A-AUT 0.0 (0.01)"),
-        ])
-        self.assertEqual(evaluate_classifier_mock.call_count, 4)
+    def test_unknown_model(self) -> None:
+        name = "unknown"
+
+        with self.assertRaises(NotImplementedError):
+            get_model_class(name)
 
 
 if __name__ == '__main__':

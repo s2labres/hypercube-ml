@@ -1,90 +1,73 @@
-import os
-import tqdm
 import argparse
-import datetime
+import os
+from typing import Optional
 
-from android_malware_detectors.utils.io_operations import dump_pickle
-from android_malware_detectors.datasets_utils.dataset_builder import get_labels_from_meta
-from android_malware_detectors.datasets_utils.dataset_builder import divide_samples_by_date
-from android_malware_detectors.utils.logging import LoggerManager
+from android_malware_detectors.datasets_utils import (
+    divide_samples_by_date,
+    get_labels_from_meta,
+)
+from android_malware_detectors.utils import dump_pickle
 
+from hypercube.temporal_luck.utils import make_file_path
 from hypercube.utils import get_model_class
 
+from experiments.common import CLASSIFIERS, year_period
+from experiments.temporal_luck import config
 
-def evaluate_all_models(classifiers_list, classifiers_path_root, dataset_names_list, dataset_paths_list,
-                        meta_file_paths_list, start_year, end_year, date_type_list,
-                        vtts_list, root_output_dir):
-    classifiers_paths = []
-    for classifier_type in classifiers_list:
-        for dataset_name in dataset_names_list:
-            classifiers_paths.append(os.path.join(classifiers_path_root, classifier_type, dataset_name))
-
-    for index, classifier_type in enumerate(classifiers_list):
-        start_index, end_index = (index * len(dataset_names_list),
-                                  index * len(dataset_names_list) + len(dataset_names_list))
-        dataset_paths = dataset_paths_list[start_index:end_index]
-        iterator = zip(classifiers_paths[start_index:end_index], dataset_names_list, dataset_paths,
-                       meta_file_paths_list, date_type_list, vtts_list)
-        progressive_iterator = tqdm.tqdm(iterator, total=len(dataset_names_list))
-
-        for classifier_dir, dataset_name, dataset_path, meta_file_path, date_type, vtt in progressive_iterator:
-            LoggerManager.get_logger(__name__).info(f"Classifier={classifier_type} | Dataset={dataset_name}")
-            output_dir = os.path.join(root_output_dir, classifier_type, dataset_name)
-            os.makedirs(output_dir, exist_ok=True)
-            evaluate_dataset_by_year(classifier_type, classifier_dir, dataset_path, meta_file_path,
-                                     start_year, end_year, date_type, vtt, output_dir)
+RESULTS_FILE = "time_aware_evaluations.pickle"
 
 
-def evaluate_dataset_by_year(classifier_type, root_classifier_dir, dataset_path, meta_file_path, start_year, end_year,
-                             date_type, vtt, output_dir, skip_if_non_empty=True):
-    for year in range(start_year, end_year + 1):
-        LoggerManager.get_logger(__name__).info(f"Testing model trained on {year} "
-                                                f"on range [{year + 1}, {end_year + 1}]")
+def evaluate_model(
+    classifier: str,
+    dataset: str,
+    year: int,
+    data_dir: str,
+    models_dir: str,
+    results_dir: str,
+) -> None:
+    """
+    Evaluate the model trained on one year on all the following years.
+    """
+    output_dir = os.path.join(results_dir, classifier, dataset, str(year))
+    save_path = os.path.join(output_dir, RESULTS_FILE)
+    if os.path.exists(save_path):
+        return
+    settings = config.DATASETS[dataset]
+    features = config.features_path(dataset, classifier, data_dir)
+    meta = config.meta_path(dataset, data_dir)
+    period = year_period(year + 1, config.PERIOD[1].year)
+    labels = get_labels_from_meta(features, settings["vtt"], *period,
+                                  settings["date_type"], meta)
+    samples = divide_samples_by_date(
+        features, *period, settings["date_type"], "monthly", 1, meta)
+    model_dir = make_file_path(
+        os.path.join(models_dir, classifier, dataset), *year_period(year))
+    model = get_model_class(classifier)(model_dir)
+    model.load()
+    results = model.evaluate_time_aware(
+        features, labels, samples, other_metrics=["fpr"])
+    os.makedirs(output_dir, exist_ok=True)
+    dump_pickle(save_path, results)
 
-        save_path = os.path.join(output_dir, str(year))
-        os.makedirs(save_path, exist_ok=True)
-        save_path = os.path.join(save_path, f"time_aware_evaluations.pickle")
 
-        if skip_if_non_empty and os.path.exists(save_path):
-            LoggerManager.get_logger(__name__).info("already computed --- skipping")
-            continue
-
-        start_date = datetime.date(day=1, month=1, year=year + 1)
-        end_date = datetime.date(day=31, month=12, year=end_year + 1)
-        labels_dict = get_labels_from_meta(dataset_path, vtt, start_date, end_date,
-                                           date_type, meta_file_path, is_azoo_meta=False)
-        print("dataset path and dates", dataset_path, start_date, end_date, date_type, meta_file_path)
-        samples_by_date_dict = divide_samples_by_date(dataset_path, start_date, end_date, date_type,
-                                                      "monthly", 1, meta_file_path)
-
-        classifier_class = get_model_class(classifier_type)
-        classifier_dir = os.path.join(root_classifier_dir, str(year))
-        classifier = classifier_class(classifier_dir)
-        classifier.load()
-
-        time_aware_evaluation_results = classifier.evaluate_time_aware(dataset_path, labels_dict, samples_by_date_dict)
-        dump_pickle(save_path, time_aware_evaluation_results)
+def main(argv: Optional[list[str]] = None) -> None:
+    """
+    Evaluate the model of every training year, classifier and dataset.
+    """
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--classifiers", nargs="+", default=CLASSIFIERS)
+    parser.add_argument("--datasets", nargs="+",
+                        default=list(config.DATASETS))
+    parser.add_argument("--data-dir", default="data")
+    parser.add_argument("--models-dir", default=config.MODELS_DIR)
+    parser.add_argument("--results-dir", default=config.RESULTS_DIR)
+    args = parser.parse_args(argv)
+    for classifier in args.classifiers:
+        for dataset in args.datasets:
+            for year in range(config.PERIOD[0].year, config.PERIOD[1].year):
+                evaluate_model(classifier, dataset, year, args.data_dir,
+                               args.models_dir, args.results_dir)
 
 
 if __name__ == '__main__':
-    parser = argparse.ArgumentParser()
-    parser.add_argument("classifiers_list", nargs="+", choices=["DrebinSVM", "Malscan", "RAMDA", "DeepDrebin", "HCC"])
-    parser.add_argument("--classifiers-path", required=True)
-    parser.add_argument("--datasets", nargs="+")
-    parser.add_argument("--datasets-paths", nargs="+")
-    parser.add_argument("--meta-paths", nargs="+")
-    parser.add_argument("--date-types", nargs="+")
-    parser.add_argument("--start-year", type=int, default=2014)
-    parser.add_argument("--end-year", type=int, default=2017)
-    parser.add_argument("--vtts", nargs="+", type=int, default=[15, 4])
-    parser.add_argument("--root-output-dir", default="evaluation_results/temporal_luck")
-    args = parser.parse_args()
-
-    assert (len(args.classifiers_list) * len(args.datasets)) == len(args.datasets_paths)
-    assert len(args.meta_paths) == len(args.vtts) == len(args.date_types)
-
-    os.makedirs(args.root_output_dir, exist_ok=True)
-
-    evaluate_all_models(args.classifiers_list, args.classifiers_path, args.datasets, args.datasets_paths,
-                        args.meta_paths, args.start_year, args.end_year, args.date_types,
-                        args.vtts, args.root_output_dir)
+    main()

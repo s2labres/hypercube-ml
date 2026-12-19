@@ -1,90 +1,99 @@
+import argparse
 import os
 import random
-from argparse import ArgumentParser
+from typing import Optional
 
-import tqdm
-from android_malware_detectors.datasets_utils.androzoo_utils import load_androzoo_info_by_keys
-from android_malware_detectors.utils import dump_json
+from experiments.common import detections, iter_androzoo, save_json
+from experiments.markets.dataset_configurations import (
+    DATASET_CONFIGURATION,
+    get_amounts_to_sample,
+)
 
-from experiments.markets.dataset_configurations import get_amounts_to_sample
+GOOGLE_PLAY = "play.google.com"
+THIRD_PARTY = {"anzhi", "appchina"}
 
-
-def generate_all_datasets(azoo_csv, vtt=2):
-    configs = ["gp", "aa", "even", "prop", "gpaa", "aagp"]
-    azoo_dict = load_androzoo_info_by_keys(azoo_csv, keys=["vt_detection", "markets"], crawl_date_present=True)
-    chinese_malware, gp_malware = get_available_malware(azoo_dict, vtt)
-    chinese_goodware, gp_goodware = get_available_goodware(azoo_dict)
-    for config in tqdm.tqdm(configs, desc="Configs"):
-        for run_number in tqdm.tqdm(range(1, 6), desc=f"Runs for {config}", leave=False):
-            chinese_malware_copy, chinese_goodware_copy = chinese_malware.copy(), chinese_goodware.copy()
-            gp_malware_copy, gp_goodware_copy = gp_malware.copy(), gp_goodware.copy()
-            random.seed(run_number)
-            create_dataset(config, gp_goodware_copy, gp_malware_copy,
-                           chinese_goodware_copy, chinese_malware_copy,
-                           run_number)
+Pools = dict[str, list[str]]
 
 
-def create_dataset(dataset_configuration, gp_goodware, gp_malware, aa_goodware, aa_malware, run_number=1):
-    (train_goodware_gp, train_goodware_aa, train_malware_gp, train_malware_aa,
-     test_goodware_gp, test_goodware_aa, test_malware_gp, test_malware_aa) = get_amounts_to_sample(
-        dataset_configuration
-    )
-
-    gp_goodware_train_shas, gp_goodware = randomly_sample_and_pop(gp_goodware, train_goodware_gp)
-    aa_goodware_train_shas, aa_goodware = randomly_sample_and_pop(aa_goodware, train_goodware_aa)
-    gp_malware_train_shas, gp_malware = randomly_sample_and_pop(gp_malware, train_malware_gp)
-    aa_malware_train_shas, aa_malware = randomly_sample_and_pop(aa_malware, train_malware_aa)
-
-    gp_goodware_test_shas, gp_goodware = randomly_sample_and_pop(gp_goodware, test_goodware_gp)
-    aa_goodware_test_shas, aa_goodware = randomly_sample_and_pop(aa_goodware, test_goodware_aa)
-    gp_malware_test_shas, gp_malware = randomly_sample_and_pop(gp_malware, test_malware_gp)
-    aa_malware_test_shas, aa_malware = randomly_sample_and_pop(aa_malware, test_malware_aa)
-
-    train_shas = gp_goodware_train_shas + aa_goodware_train_shas + gp_malware_train_shas + aa_malware_train_shas
-    test_shas = gp_goodware_test_shas + aa_goodware_test_shas + gp_malware_test_shas + aa_malware_test_shas
-
-    base_path = f"data/app_markets/shas/{dataset_configuration}/"
-    os.makedirs(base_path, exist_ok=True)
-    train_file_path = os.path.join(base_path, f"train_{run_number}.json")
-    dump_json(train_file_path, train_shas)
-    test_file_path = os.path.join(base_path, f"test_{run_number}.json")
-    dump_json(test_file_path, test_shas)
-
-
-def get_available_malware(azoo_dict, vtt):
-    chinese_malware, gp_malware = [], []
-    for sha, entry in azoo_dict.items():
-        if entry["vt_detection"] and int(entry["vt_detection"]) >= vtt:
-            if "google" in entry["markets"]:
-                gp_malware.append(sha)
-            if "anzhi" in entry["markets"] or "appchina" in entry["markets"]:
-                chinese_malware.append(sha)
-    return chinese_malware, gp_malware
+def get_pools(azoo_csv: str, vtt: int, allow_multi_market: bool) -> Pools:
+    """
+    :param allow_multi_market: keep apps published both on GooglePlay and on
+        a third-party market, in both pools.
+    :return: the goodware and malware hashes of each market group.
+    """
+    pools: Pools = {
+        "goodware_gp": [], "goodware_aa": [],
+        "malware_gp": [], "malware_aa": [],
+    }
+    for row in iter_androzoo(azoo_csv):
+        count = detections(row)
+        if count is None or 0 < count < vtt:
+            continue
+        markets = set(row["markets"].split("|"))
+        groups = [group for group, present in
+                  (("gp", GOOGLE_PLAY in markets),
+                   ("aa", bool(markets & THIRD_PARTY))) if present]
+        if len(groups) > 1 and not allow_multi_market:
+            continue
+        label = "malware" if count else "goodware"
+        for group in groups:
+            pools[f"{label}_{group}"].append(row["sha256"])
+    return pools
 
 
-def get_available_goodware(azoo_dict):
-    chinese_goodware, gp_goodware = [], []
-    for sha, entry in azoo_dict.items():
-        if entry["vt_detection"] == '0':
-            if "google" in entry["markets"]:
-                gp_goodware.append(sha)
-            if "anzhi" in entry["markets"] or "appchina" in entry["markets"]:
-                chinese_goodware.append(sha)
-    return chinese_goodware, gp_goodware
+def create_dataset(
+    configuration: str, pools: Pools, generator: random.Random
+) -> tuple[list[str], list[str]]:
+    """
+    :return: disjoint training and test hashes of a configuration.
+    """
+    amounts = get_amounts_to_sample(configuration)
+    names = ["goodware_gp", "goodware_aa", "malware_gp", "malware_aa"]
+    used: set = set()
+    splits = []
+    for split in (amounts[:4], amounts[4:]):
+        hashes: list = []
+        for name, amount in zip(names, split):
+            available = [sha for sha in pools[name] if sha not in used]
+            selected = generator.sample(available, amount)
+            used.update(selected)
+            hashes += selected
+        splits.append(hashes)
+    return splits[0], splits[1]
 
 
-def randomly_sample_and_pop(hash_list, n):
-    if n == 0:
-        return [], hash_list
-    if n > len(hash_list):
-        raise ValueError("n is greater than the number of items in the list.")
-    selected = random.sample(hash_list, n)
-    hash_list = list(set(hash_list) - set(selected))
-    return selected, hash_list
+def generate_all_datasets(
+    azoo_csv: str, output_dir: str, vtt: int, published: bool, runs: int
+) -> None:
+    """
+    Sample every configuration of the app market experiment.
+    """
+    pools = get_pools(azoo_csv, vtt, published)
+    for configuration in DATASET_CONFIGURATION:
+        for run in range(1, runs + 1):
+            train, test = create_dataset(
+                configuration, pools, random.Random(run))
+            directory = os.path.join(output_dir, configuration)
+            save_json(os.path.join(directory, f"train_{run}.json"), train)
+            save_json(os.path.join(directory, f"test_{run}.json"), test)
 
 
-if __name__ == "__main__":
-    argument_parser = ArgumentParser()
-    argument_parser.add_argument("azoo_csv_path")
-    args = argument_parser.parse_args()
-    generate_all_datasets(args.azoo_csv_path)
+def main(argv: Optional[list[str]] = None) -> None:
+    """
+    Sample the hashes of the app market experiment (Section VI).
+    """
+    parser = argparse.ArgumentParser()
+    parser.add_argument("azoo_csv_path")
+    parser.add_argument("--output-dir", default="data/app_markets/shas")
+    parser.add_argument("--vtt", type=int, default=2)
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument(
+        "--published", action="store_true",
+        help="Keep apps listed in both market groups, as in the paper.")
+    args = parser.parse_args(argv)
+    generate_all_datasets(args.azoo_csv_path, args.output_dir, args.vtt,
+                          args.published, args.runs)
+
+
+if __name__ == '__main__':
+    main()

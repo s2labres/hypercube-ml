@@ -1,123 +1,145 @@
+import argparse
+import json
 import os
 import pickle
-from argparse import ArgumentParser
+from typing import Optional
 
-import tqdm
-from android_malware_detectors.detectors.drebin.deepdrebin import DeepDrebin
-from android_malware_detectors.detectors.drebin.svm_detector import DrebinSVM
-from android_malware_detectors.detectors.ramda.detector import RAMDADetector
-from android_malware_detectors.detectors.malscan.malscan_rf import MalScanRF
-from android_malware_detectors.detectors.hcc.hcc_drebin_detector import HCCDrebinDetector
-from android_malware_detectors.datasets_utils.dataset_builder import get_labels_from_meta
-from android_malware_detectors.utils import load_json
+from android_malware_detectors.datasets_utils.dataset_loader import (
+    load_dataset_hashes,
+)
 
+from hypercube.utils import get_model_class
 
-def evaluate_all(classifiers_list, azoo_dict, root_output_dir):
-    experiments_list = ['gp_gp', 'gp_aa', 'gp_even', 'gp_prop',
-                        'aa_aa', 'aa_gp', 'aa_even', 'aa_prop',
-                        'even_gp', 'even_aa', 'even_even',
-                        'prop_gp', 'prop_aa', 'prop_prop',
-                        'gpaa_gpaa', 'gpaa_aagp',
-                        'aagp_gpaa', 'aagp_aagp']
+from experiments.common import (
+    CLASSIFIERS,
+    FEATURE_FILES,
+    iter_androzoo,
+    make_labels,
+)
+from experiments.sets_evaluation import train_arguments
 
-    for index, classifier_type in enumerate(classifiers_list):
-        for experiment_config in experiments_list:
-            print(f"Classifier={classifier_type} | Experiment={experiment_config}")
-            output_dir = os.path.join(root_output_dir, f"exp/{experiment_config}")
-            evaluate(classifier_type, azoo_dict, experiment_config, output_dir)
+EXPERIMENTS = [
+    "gp_gp", "gp_aa", "gp_even", "gp_prop",
+    "aa_aa", "aa_gp", "aa_even", "aa_prop",
+    "even_gp", "even_aa", "even_even",
+    "prop_gp", "prop_aa", "prop_prop",
+    "gpaa_gpaa", "gpaa_aagp", "aagp_gpaa", "aagp_aagp",
+]
 
 
-def evaluate(classifier_type, azoo_dict, experiment_config, output_dir):
-    for run_number in tqdm.tqdm(range(1, 6)):
-        print('#' * 20)
-        print(f"Classifier {classifier_type} | Config {experiment_config} | Run {run_number}")
-        print('#' * 20)
-
-        train_config = experiment_config.split('_')[0]
-        test_config = experiment_config.split('_')[1]
-
-        base_path = "data/app_markets/shas"
-        train_file = os.path.join(base_path, train_config, f"train_{run_number}.json")
-        test_file = os.path.join(base_path, test_config, f"test_{run_number}.json")
-        training_shas, testing_shas = load_json(train_file), load_json(test_file)
-
-        base_feature_path = 'data/app_markets/datasets'
-        train_dataset_path, test_dataset_path, labels_dict_train, labels_dict_test = get_dataset_and_labels(
-            classifier_type, azoo_dict, base_feature_path, train_config, test_config
-        )
-        training_shas = check_if_sha_in_dict(labels_dict_train, training_shas)
-        testing_shas = check_if_sha_in_dict(labels_dict_test, testing_shas)
-        evaluate_classifier(run_number, classifier_type, train_dataset_path, test_dataset_path,
-                            training_shas, testing_shas, labels_dict_train, labels_dict_test,
-                            os.path.join(output_dir, str(run_number)))
+def load_hashes(shas_dir: str, config: str, split: str, run: int) -> list:
+    """
+    :return: the hashes of a split of a configuration.
+    """
+    path = os.path.join(shas_dir, config, f"{split}_{run}.json")
+    with open(path) as shas_file:
+        return [sha.lower() for sha in json.load(shas_file)]
 
 
-def evaluate_classifier(run_number, classifier_type, train_dataset_path, test_dataset_path,
-                        training_shas, testing_shas, labels_dict_train, labels_dict_test, output_dir):
-    mod_output_dir = os.path.join(output_dir, classifier_type.lower())
-    os.makedirs(mod_output_dir, exist_ok=True)
-    if classifier_type == "DrebinSVM":
-        detector = DrebinSVM(mod_output_dir)
-    elif classifier_type == "DeepDrebin":
-        detector = DeepDrebin(mod_output_dir)
-    elif classifier_type == "MalScan":
-        detector = MalScanRF(mod_output_dir)
-    elif classifier_type == "RAMDA":
-        detector = RAMDADetector(mod_output_dir)
-    elif classifier_type == "HCC":
-        detector = HCCDrebinDetector(mod_output_dir)
-    else:
-        raise ValueError(f"classifier {classifier_type} not supported")
-
-    if classifier_type == "HCC":
-        family_dict_json = 'data/all_families_db.json'
-        detector.train(train_dataset_path, labels_dict_train, training_shas,
-                       family_dict_path=family_dict_json, epochs=5)
-    else:
-        detector.train(train_dataset_path, labels_dict_train, training_shas)
-    evaluation_results = detector.evaluate(test_dataset_path, labels_dict_test, testing_shas)
-    save_path = os.path.join(mod_output_dir, f'performance_{run_number}.pkl')
-    with open(save_path, 'wb') as f:
-        pickle.dump(evaluation_results, f)
+def load_needed_meta(azoo_csv: str, shas_dir: str, runs: int) -> dict:
+    """
+    :return: the AndroZoo rows of every sampled app.
+    """
+    wanted: set = set()
+    for config in {name for e in EXPERIMENTS for name in e.split("_")}:
+        for split in ("train", "test"):
+            for run in range(1, runs + 1):
+                wanted.update(load_hashes(shas_dir, config, split, run))
+    return {row["sha256"]: row for row in iter_androzoo(azoo_csv)
+            if row["sha256"] in wanted}
 
 
-def get_dataset_and_labels(classifier_type, azoo_dict, base_feature_path, train_config, test_config, vtt=4):
-    start_date, end_date, date_type = "1-1-1800", "1-1-2500", "dex_date"
-
-    if classifier_type in ["DrebinSVM", "DeepDrebin", "HCC"]:
-        train_dataset_path = os.path.join(base_feature_path, f'{train_config}/train_compressed_drebin.json')
-        test_dataset_path = os.path.join(base_feature_path, f'{test_config}/test_compressed_drebin.json')
-    elif classifier_type == "MalScan":
-        train_dataset_path = os.path.join(base_feature_path, f'{train_config}/train_compressed_malscan.pickle')
-        test_dataset_path = os.path.join(base_feature_path, f'{test_config}/test_compressed_malscan.pickle')
-    elif classifier_type == "RAMDA":
-        train_dataset_path = os.path.join(base_feature_path, f'{train_config}/train_compressed_ramda.pickle')
-        test_dataset_path = os.path.join(base_feature_path, f'{test_config}/test_compressed_ramda.pickle')
-    else:
-        raise ValueError(f"Unknown classifier type: {classifier_type}")
-
-    labels_dict_train = get_labels_from_meta(train_dataset_path, vtt, start_date, end_date,
-                                             date_type, azoo_dict, is_azoo_meta=True)
-    labels_dict_test = get_labels_from_meta(test_dataset_path, vtt, start_date, end_date,
-                                            date_type, azoo_dict, is_azoo_meta=True)
-    return train_dataset_path, test_dataset_path, labels_dict_train, labels_dict_test
+def features_of(
+    args: argparse.Namespace, classifier: str, config: str, split: str
+) -> str:
+    """
+    :return: the features of a split of a configuration.
+    """
+    return os.path.join(args.features_dir, config,
+                        f"{split}_compressed_{FEATURE_FILES[classifier]}")
 
 
-def check_if_sha_in_dict(label_dict, hashes):
-    output = []
-    for sha in hashes:
-        sha = sha.lower()
-        label = label_dict.get(sha)
-        if label is not None:
-            output.append(sha)
-    return output
+def usable(
+    hashes: list[str], features: str, labels: dict[str, int]
+) -> list[str]:
+    """
+    :return: the hashes having both features and a label.
+    """
+    available = {sha.lower() for sha in load_dataset_hashes(features)}
+    selected = [sha for sha in hashes if sha in available and sha in labels]
+    if len(selected) < len(hashes):
+        print(f"{features}: {len(hashes) - len(selected)} apps missing")
+    return selected
+
+
+def evaluate_run(
+    args: argparse.Namespace,
+    classifier: str,
+    experiment: str,
+    run: int,
+    meta: dict,
+) -> None:
+    """
+    Train on one configuration, test on another and save the metrics.
+    """
+    output_dir = os.path.join(args.output_dir, "exp", experiment, str(run),
+                              classifier.lower())
+    os.makedirs(output_dir, exist_ok=True)
+    features, hashes, labels = {}, {}, {}
+    for split, config in zip(("train", "test"), experiment.split("_")):
+        features[split] = features_of(args, classifier, config, split)
+        sampled = load_hashes(args.shas_dir, config, split, run)
+        labels[split] = make_labels(meta, sampled, args.vtt)
+        hashes[split] = usable(sampled, features[split], labels[split])
+    detector = get_model_class(classifier)(output_dir)
+    epochs = 5 if args.published else None
+    detector.train(
+        features["train"], labels["train"], sorted(hashes["train"]),
+        **train_arguments(classifier, args.families, epochs))
+    results = detector.evaluate(
+        features["test"], {sha: labels["test"][sha] for sha in hashes["test"]},
+        sorted(hashes["test"]))
+    path = os.path.join(output_dir, f"performance_{run}.pkl")
+    with open(path, "wb") as results_file:
+        pickle.dump(results, results_file)
+
+
+def parse_arguments(argv: Optional[list[str]]) -> argparse.Namespace:
+    """
+    :return: the arguments, --published implying VTT 4.
+    """
+    parser = argparse.ArgumentParser()
+    parser.add_argument("models_list", nargs="+", choices=CLASSIFIERS)
+    parser.add_argument("--azoo-csv",
+                        default="data/latest_with-added-date.csv")
+    parser.add_argument("--shas-dir", default="data/app_markets/shas")
+    parser.add_argument("--features-dir", default="data/app_markets/datasets")
+    parser.add_argument("--output-dir",
+                        default="evaluation_results/app_markets")
+    parser.add_argument("--families", default="data/all_families_db.json")
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--vtt", type=int)
+    parser.add_argument(
+        "--published", action="store_true",
+        help="Label with VTT 4 and train HCC for 5 epochs.")
+    args = parser.parse_args(argv)
+    if args.vtt is None:
+        args.vtt = 4 if args.published else 2
+    return args
+
+
+def main(argv: Optional[list[str]] = None) -> None:
+    """
+    Run every train/test scenario of Table VI.
+    """
+    args = parse_arguments(argv)
+    meta = load_needed_meta(args.azoo_csv, args.shas_dir, args.runs)
+    for classifier in args.models_list:
+        for experiment in EXPERIMENTS:
+            for run in range(1, args.runs + 1):
+                print(f"{classifier} | {experiment} | run {run}")
+                evaluate_run(args, classifier, experiment, run, meta)
 
 
 if __name__ == '__main__':
-    argument_parser = ArgumentParser()
-    argument_parser.add_argument("models_list", nargs='+', choices=["DrebinSVM", "DeepDrebin", "RAMDA", "MalScan", "HCC"])
-    args = argument_parser.parse_args()
-    _root_output_dir = "evaluation_results/app_markets/"
-    os.makedirs(_root_output_dir, exist_ok=True)
-    _azoo_dict = "/home/mario/data/android/latest-with-added-13-april-2026.csv"
-    evaluate_all(args.models_list, _azoo_dict, _root_output_dir)
+    main()

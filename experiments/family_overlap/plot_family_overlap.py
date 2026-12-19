@@ -1,58 +1,32 @@
-from collections import defaultdict
+import matplotlib.pyplot as plt
+import numpy as np
 
-from android_malware_detectors.utils import load_json
-
-from experiments.family_overlap.overlap_computer import compute_all_overlaps
-from experiments.family_overlap.plotter import plot
-
-
-def compute_family_overlaps(meta_files_by_group, families_db_file, is_azoo, date_type):
-    meta_files_by_group = filter_out_goodware(meta_files_by_group)
-    overlaps_by_group, stds_by_group = {}, {}
-    for group, meta_files in meta_files_by_group.items():
-        print("GROUP", group)
-        _date_type = date_type
-        if isinstance(date_type, dict):
-            _date_type = date_type[group]
-        average_overlaps_by_year, std = compute_all_overlaps(meta_files, families_db_file, is_azoo, _date_type)
-        overlaps_by_group[group] = average_overlaps_by_year
-        stds_by_group[group] = std
-    return overlaps_by_group, stds_by_group
+from experiments.common import save_figure
+from experiments.family_overlap.overlap_computer import Overlaps
 
 
-def plot_family_overlaps(overlaps_by_group, stds_by_group, save_path, colors=None, hatches=None, order=None):
-    if colors is None:
-        colors = ["#2E4057", "#98B6B1", "#FBDCE2", "#B24C63", "#C1666B"]
-    if hatches is None:
-        hatches = [None] * 10
-    results_list, std_list, labels_list, colors_list, years_list = [], [], [], [], []
-    if order is None:
-        iterator = overlaps_by_group.items()
-    else:
-        iterator = [(group, overlaps_by_group[group]) for group in order]
-    for group, overlaps_by_year in iterator:
-        results_list.append(get_overlaps_sorted(overlaps_by_year))
-        std_list.append(get_overlaps_sorted(stds_by_group[group]))
-        labels_list.append(f"$\mathcal{{D}}_{group}$")
-        years_list = sorted(list(overlaps_by_year))
-    plot(results_list, std_list, labels_list, colors, hatches, years_list, save_path)
+def plot_family_overlaps(
+    groups: dict[str, tuple[Overlaps, Overlaps]],
+    save_path: str,
+    colors: list[str],
+    hatches: list,
+) -> None:
+    """
+    Plot the yearly family overlap of each group of datasets as bars.
 
-
-def filter_out_goodware(meta_files_dict):
-    filtered_out_metas = defaultdict(list)
-    for group, meta_files in meta_files_dict.items():
-        for meta_file in meta_files:
-            meta = load_json(meta_file)
-            if isinstance(meta, list):
-                meta = {e["sha256"].lower(): e for e in meta}
-            new_meta = {h: e for h, e in meta.items() if e.get("vt_detection") and int(e["vt_detection"]) > 0}
-            filtered_out_metas[group].append(new_meta)
-    return filtered_out_metas
-
-
-def get_overlaps_sorted(overlaps_by_year):
-    overlap_tuples = [(year, overlap) for year, overlap in overlaps_by_year.items()]
-    overlap_tuples.sort(key=lambda x: x[0])
-    print(overlap_tuples)
-    overlap_list = [t[1] for t in overlap_tuples]
-    return overlap_list
+    :param groups: {label: (mean overlaps, standard deviations)}.
+    """
+    periods = sorted(set().union(*(mean for mean, _ in groups.values())))
+    ticks = np.arange(len(periods)) * 2.5
+    width = 0.5
+    figure, axis = plt.subplots()
+    for index, (label, (mean, std)) in enumerate(groups.items()):
+        offset = (index - (len(groups) - 1) / 2) * width
+        axis.bar(ticks + offset, [mean.get(p, 0.0) for p in periods], width,
+                 yerr=[std.get(p, 0.0) for p in periods], label=label,
+                 color=colors[index], hatch=hatches[index])
+    axis.set_xticks(ticks, [str(p.year) for p in periods], rotation=45)
+    axis.set_ylim(0.0, 1.0)
+    axis.set_ylabel("% Family Overlap w/ Training")
+    axis.legend(loc="center left", bbox_to_anchor=(1.0, 0.5))
+    save_figure(figure, save_path)

@@ -1,262 +1,294 @@
+import datetime
 import os
 from collections import defaultdict
+from typing import Optional
 
-from android_malware_detectors.datasets_utils import get_labels_from_meta, get_shas_in_time_frame, \
-    divide_samples_by_date
-from android_malware_detectors.detectors.base.base_detector import BaseDetector
-from android_malware_detectors.utils import LoggerManager, dump_pickle, load_pickle
+from android_malware_detectors.datasets_utils import (
+    divide_samples_by_date,
+    get_labels_from_meta,
+    get_shas_in_time_frame,
+)
+from android_malware_detectors.utils import (
+    LoggerManager,
+    dump_pickle,
+    load_pickle,
+)
 
-from hypercube.temporal_luck.aut import average_aut
-from hypercube.temporal_luck.temporal_windows import training_slice_iterator, test_slice_iterator
+from hypercube.temporal_luck.aut import Results, aut, average_aut
+from hypercube.temporal_luck.temporal_windows import (
+    Window,
+    test_slice_iterator,
+    training_slice_iterator,
+)
 from hypercube.temporal_luck.utils import make_file_path
+
+Summary = dict[tuple[str, str], tuple[list[float], float, float]]
 
 
 class TemporalLuckEvaluator:
-    def __init__(self):
-        self.classifiers = set()
-        self.classifiers_objects = {}
-        self.classifiers_classes = {}
-        self.datasets = set()
-        self.datasets_meta_path = {}
-        self.datasets_vtt = {}
-        self.datasets_date_type = {}
-        self.classifier_to_dataset = defaultdict(dict)
+    """
+    Rolling time window training and evaluation of malware classifiers.
+    """
 
-    def register_dataset(self, dataset_name: str):
+    def __init__(self) -> None:
+        self.classifiers_classes: dict[str, type] = {}
+        self.datasets: set[str] = set()
+        self.datasets_meta_path: dict[str, str] = {}
+        self.datasets_vtt: dict[str, int] = {}
+        self.datasets_date_type: dict[str, str] = {}
+        self.classifier_to_dataset: dict = defaultdict(dict)
+
+    def register_dataset(self, dataset_name: str) -> None:
         """
         :param dataset_name: the name of the dataset.
-
-        Register a dataset name.
         """
         self.datasets.add(dataset_name)
 
-    def register_meta_path(self, dataset_name: str, meta_path: str):
+    def register_meta_path(self, dataset_name: str, meta_path: str) -> None:
         """
-        :param dataset_name: the name of the dataset.
-        :param meta_path: the path of the meta file for dataset_name.
-
-        Register the meta path to be used for dataset_name.
+        :param dataset_name: a registered dataset.
+        :param meta_path: path of its meta file.
         """
-        if dataset_name not in self.datasets:
-            raise KeyError(f"Dataset {dataset_name} not registered. "
-                           f"You need to call register_dataset){dataset_name} first")
+        self._check_dataset(dataset_name)
         self.datasets_meta_path[dataset_name] = meta_path
 
-    def register_vtt(self, dataset_name: str, vtt: int):
+    def register_vtt(self, dataset_name: str, vtt: int) -> None:
         """
-        :param dataset_name: the name of the dataset.
-        :param vtt: the vtt for dataset_name.
-
-        Register the VTT value to be used for dataset_name
+        :param dataset_name: a registered dataset.
+        :param vtt: minimum number of detections of its malware.
         """
-        if dataset_name not in self.datasets:
-            raise KeyError(f"Dataset {dataset_name} not registered. "
-                           f"You need to call register_dataset){dataset_name} first")
+        self._check_dataset(dataset_name)
         self.datasets_vtt[dataset_name] = vtt
 
-    def register_date_type(self, dataset_name: str, date_type: str):
+    def register_date_type(self, dataset_name: str, date_type: str) -> None:
         """
-        :param dataset_name: the name of the dataset.
-        :param date_type: the key in the meta_file for accessing samples' timestamps.
-
-        Register the meta path to be used for dataset_name
+        :param dataset_name: a registered dataset.
+        :param date_type: key of the timestamps in its meta file.
         """
-        if dataset_name not in self.datasets:
-            raise KeyError(f"Dataset {dataset_name} not registered. "
-                           f"You need to call register_dataset){dataset_name} first")
+        self._check_dataset(dataset_name)
         self.datasets_date_type[dataset_name] = date_type
 
-    def register_classifier_object(self, classifier_name: str, classifier_object: BaseDetector):
+    def register_classifier_class(
+        self, classifier_name: str, classifier_class: type
+    ) -> None:
         """
         :param classifier_name: the name of the classifier.
-        :param classifier_object: the classifier object, it needs to extend BaseDetector or expose a similar interface.
-
-        Register a classifier to be used in the evaluation
+        :param classifier_class: a BaseDetector subclass, or a class with a
+            similar interface.
         """
-        if not hasattr(classifier_object, "train"):
-            raise NotImplementedError(f"Classifier {classifier_name} doesn't have a train method")
-        if not hasattr(classifier_object, "evaluate_time_aware"):
-            raise NotImplementedError(f"Classifier {classifier_name} doesn't have a evaluate_time_aware method")
-        self.classifiers.add(classifier_name)
-        self.classifiers_objects[classifier_name] = classifier_object
-
-    def register_classifier_class(self, classifier_name: str, classifier_class):
-        """
-        :param classifier_name: the name of the classifier
-        :param classifier_class: the classifier class, it needs to extend BaseDetector or expose a similar interface
-
-        Register a classifier to be used in the evaluation
-        """
-        if not hasattr(classifier_class, "train"):
-            raise NotImplementedError(f"Classifier {classifier_name} doesn't have a train method")
-        if not hasattr(classifier_class, "evaluate_time_aware"):
-            raise NotImplementedError(f"Classifier {classifier_name} doesn't have a evaluate_time_aware method")
-        self.classifiers.add(classifier_name)
+        for method in ("train", "evaluate_time_aware"):
+            if not hasattr(classifier_class, method):
+                raise NotImplementedError(
+                    f"Classifier {classifier_name} has no {method} method"
+                )
         self.classifiers_classes[classifier_name] = classifier_class
 
-    def register_dataset_for_classifier(self, dataset_name: str, classifier_name: str, dataset_path: str):
+    def register_dataset_for_classifier(
+        self, dataset_name: str, classifier_name: str, dataset_path: str
+    ) -> None:
         """
-        :param dataset_name: the name of the dataset
-        :param classifier_name: the name of the classifier
-        :param dataset_path: the path of the dataset containing the features required by classifier_name
+        :param dataset_name: a registered dataset.
+        :param classifier_name: a registered classifier.
+        :param dataset_path: path of the features used by the classifier.
         """
-        if dataset_name not in self.datasets:
-            raise KeyError(f"Dataset {dataset_name} not registered. "
-                           f"You need to call register_dataset){dataset_name} first")
-        if dataset_name not in self.datasets:
-            raise KeyError(f"Dataset {dataset_name} not registered. "
-                           f"You need to call register_dataset){dataset_name} first")
-        self.classifier_to_dataset[classifier_name][dataset_name] = dataset_path
+        self._check_dataset(dataset_name)
+        if classifier_name not in self.classifiers_classes:
+            raise KeyError(f"Classifier {classifier_name} not registered")
+        self.classifier_to_dataset[classifier_name][dataset_name] = (
+            dataset_path
+        )
 
-    def train_all(self, dataset_min_date, dataset_max_date, training_window_length, test_window_length,
-                  time_granularity, time_granularity_value, save_dir, families=None, compact_data=False):
+    def train_all(
+        self,
+        dataset_min_date: datetime.date,
+        dataset_max_date: datetime.date,
+        training_window_length: int,
+        test_window_length: int,
+        time_granularity: str,
+        time_granularity_value: int,
+        save_dir: str,
+        families: Optional[str] = None,
+        compact_data: bool = False,
+    ) -> str:
         """
-        Trains all registered classifiers across all registered datasets in a time window rolling manner.
-        Make sure to register one dataset path for each classifier/dataset pair.
+        Train every classifier on every training window of its datasets.
+        Models are saved in save_dir/classifier/dataset/window.
 
-        :param dataset_min_date: earliest date in the dataset you want to perform a temporal luck evaluation over
-        :param dataset_max_date: latest date in the dataset you want to perform a temporal luck evaluation over
-                                    (includes latest test date available).
-        :param training_window_length: how many years/months/days in each training splits in the evaluation
-        :param test_window_length: how many years/months/days in each testing splits in the evaluation
-        :param time_granularity: can be set to "monthly" "yearly" or "daily". Specifies the time granularity in the
-                                    evaluation.
-        :param time_granularity_value: how many days/months/years in each time slot.
-        :param save_dir: path to directory where to save the trained models. It will create a structure like:
-                            save_dir/ClassifierName/DatasetName/Date1...DateK
-        :param families: path to a JSON with family name for each malware sample. Used only for some classifiers
-                            such as HCC.
-        :param compact_data: whether the data is provided in a compact/sparse way. Currently used for MalScan.
+        :param dataset_min_date: first date of the evaluation.
+        :param dataset_max_date: last date of the evaluation, test included.
+        :param training_window_length: time units in each training window.
+        :param test_window_length: time units in each test window.
+        :param time_granularity: "daily", "weekly", "monthly" or "yearly".
+        :param time_granularity_value: days, weeks, months or years per unit.
+        :param save_dir: directory of the trained models.
+        :param families: path of a JSON with the family of each malware,
+            used by classifiers such as HCC.
+        :param compact_data: whether features are provided in sparse form.
+        :return: save_dir.
         """
-        for classifier_name in sorted(self.classifiers):
-            for dataset_name in sorted(self.classifier_to_dataset[classifier_name]):
-                model_save_dir = os.path.join(save_dir, classifier_name)
-                os.makedirs(model_save_dir, exist_ok=True)
-                self.train_classifier(classifier_name, dataset_name, dataset_min_date, dataset_max_date,
-                                      training_window_length, test_window_length, time_granularity,
-                                      time_granularity_value, model_save_dir, families, compact_data)
+        windows = list(training_slice_iterator(
+            dataset_min_date, dataset_max_date, training_window_length,
+            test_window_length, time_granularity, time_granularity_value,
+        ))
+        for classifier_name, dataset_name in self._registered_pairs():
+            for window in windows:
+                self._train_window(
+                    classifier_name, dataset_name, window, save_dir,
+                    families=families, compact_data=compact_data,
+                )
         return save_dir
 
-    def train_classifier(self, classifier_name, dataset_name, dataset_min_date, dataset_max_date,
-                         training_window_length, test_window_length, time_granularity, time_granularity_value,
-                         root_model_save_path, families=None, compact_data=False):
+    def _train_window(
+        self,
+        classifier_name: str,
+        dataset_name: str,
+        window: Window,
+        save_dir: str,
+        families: Optional[str],
+        compact_data: bool,
+    ) -> None:
+        model_path = make_file_path(
+            os.path.join(save_dir, classifier_name, dataset_name), *window
+        )
+        os.makedirs(model_path, exist_ok=True)
+        if os.listdir(model_path):
+            LoggerManager.get_logger(__name__).info("already trained")
+            return
+        model = self.classifiers_classes[classifier_name](model_path)
+        path = self.classifier_to_dataset[classifier_name][dataset_name]
+        date_type = self.datasets_date_type[dataset_name]
+        meta_path = self.datasets_meta_path[dataset_name]
+        labels = get_labels_from_meta(
+            path, self.datasets_vtt[dataset_name], *window,
+            date_type, meta_path,
+        )
+        hashes = get_shas_in_time_frame(path, *window, date_type, meta_path)
+        model.train(
+            path, labels, samples_hashes_list=hashes,
+            family_dict_path=families, compact_data=compact_data,
+        )
+        model.save()
+
+    def evaluate_all(
+        self,
+        classifiers_dir_path: str,
+        start_date: datetime.date,
+        end_date: datetime.date,
+        results_save_dir: str,
+        time_granularity: str = "monthly",
+        time_granularity_value: int = 1,
+        training_window: int = 12,
+        test_window: int = 12,
+    ) -> Summary:
         """
-        Trains an individual classifier across all registered datasets in a time window rolling manner.
+        Evaluate every trained model on its test window and compute the A-AUT.
+        The time arguments must be those used in train_all.
 
-        :param classifier_name: the name of the classifier. It must be registered.
-        :param dataset_name: the name of the dataset. It must be registered.
-        :param dataset_min_date: earliest date in the dataset you want to perform a temporal luck evaluation over
-        :param dataset_max_date: latest date in the dataset you want to perform a temporal luck evaluation over
-                                    (includes latest test date available).
-        :param training_window_length: how many years/months/days in each training splits in the evaluation
-        :param test_window_length: how many years/months/days in each testing splits in the evaluation
-        :param time_granularity: can be set to "monthly" "yearly" or "daily".
-        :param time_granularity_value: how many days/months/years in each time slot.
-        :param root_model_save_path: path to directory where to save the trained models. It will create a structure
-                                            root_model_save_path/DatasetName/Date1...DateK.
-        :param families:  path to a JSON with family name for each malware sample. Used only for some classifiers
-                            such as HCC.
-        :param compact_data: whether the data is provided in a compact/sparse way. Currently used for MalScan.
-
+        :param classifiers_dir_path: save_dir given to train_all.
+        :param results_save_dir: directory of the results.
+        :return: {(classifier, dataset): (AUT of each split, mean, std)}.
         """
-        for start_date, end_date in training_slice_iterator(dataset_min_date, dataset_max_date, training_window_length,
-                                                            test_window_length, time_granularity,
-                                                            time_granularity_value):
-            model_save_path = os.path.join(root_model_save_path, dataset_name)
-            model_save_path = make_file_path(model_save_path, start_date, end_date)
-            os.makedirs(model_save_path, exist_ok=True)
-            if len(os.listdir(model_save_path)) > 0:
-                LoggerManager().get_logger(__name__).info("already trained --- skipping")
-                continue
-            model = self.classifiers_classes[classifier_name](model_save_path)
-
-            dataset_path = self.classifier_to_dataset[classifier_name][dataset_name]
-            date_type = self.datasets_date_type[dataset_name]
-            meta_file_path = self.datasets_meta_path[dataset_name]
-            labels = get_labels_from_meta(dataset_path, self.datasets_vtt[dataset_name],
-                                          start_date, end_date,  date_type, meta_file_path)
-            samples_hashes_list = get_shas_in_time_frame(dataset_path, start_date, end_date, date_type, meta_file_path)
-
-            model.train(dataset_path, labels, samples_hashes_list=samples_hashes_list,
-                        family_dict_path=families, compact_data=compact_data)
-            model.save()
-
-    def evaluate_all(self, classifiers_dir_path, start_date, end_date, results_save_dir,
-                     time_granularity="monthly", time_granularity_value=1,
-                     training_window=12, test_window=12):
-        """
-        Evaluate all models in classifiers_dir_path in a time window rolling manner.
-        This directory should be the one passed as save_dir to the train_all method.
-
-        time_granularity, time_granularity_value, training_window, and test_window must be set to the same values
-        used in training.
-
-        :param classifiers_dir_path: path to directory where the trained models are saved. It should have a structure
-                                        such as ClassifierName/DatasetName/Date1...DateK
-        :param start_date: the earliest date in the dataset you want to perform a temporal luck evaluation over.
-        :param end_date: latest date in the dataset you want to perform a temporal luck evaluation over.
-                            (includes latest test date available).
-        :param results_save_dir: path to directory where to save the results.
-        :param time_granularity: can be set to "monthly" "yearly" or "daily".
-        :param time_granularity_value: how many days/months/years in each time slot.
-        :param training_window: how many years/months/days in each training splits in the evaluation.
-        :param test_window: how many years/months/days in each testing splits in the evaluation.
-        """
-        for classifier_name in sorted(self.classifiers):
-            for dataset_name in sorted(self.datasets):
-                LoggerManager.get_logger(__name__).info(f"Classifier={classifier_name} | Dataset={dataset_name}")
-                output_dir = os.path.join(results_save_dir, classifier_name)
-                os.makedirs(output_dir, exist_ok=True)
-                classifier_results = self.evaluate_classifier(classifier_name, classifiers_dir_path, dataset_name,
-                                                              start_date, end_date, time_granularity,
-                                                              time_granularity_value, training_window,
-                                                              test_window, output_dir)
-                a_aut, std_aut = average_aut(classifier_results, "f1", start_date, end_date,
-                                             time_granularity, test_window)
-                print(f"Classifier: {classifier_name} - Dataset: {dataset_name} - [{start_date}-{end_date}]"
-                      f"A-AUT {a_aut} ({std_aut})")
-
-    def evaluate_classifier(self, classifier_name, classifier_dir_path, dataset_name, start_date, end_date,
-                            time_granularity, time_granularity_value, train_window_length, test_window_length,
-                            output_dir, skip_if_non_empty=True):
-        results = {}
-        training_iterator = training_slice_iterator(start_date, end_date, train_window_length, test_window_length,
-                                                    time_granularity, time_granularity_value)
-        test_iterator = test_slice_iterator(start_date, end_date, train_window_length, test_window_length,
-                                            time_granularity, time_granularity_value)
-        for training_window, test_window in zip(training_iterator, test_iterator):
-            LoggerManager.get_logger(__name__).info(
-                f"Testing model trained on {training_window[0]}-{training_window[1]} "
-                f"on range [{test_window[0]}, {test_window[1]}]")
-            save_path = os.path.join(output_dir, dataset_name)
-            save_path = make_file_path(save_path, test_window[0], test_window[1])
-            os.makedirs(save_path, exist_ok=True)
-            save_path = os.path.join(save_path, f"time_aware_evaluations.pickle")
-
-            if skip_if_non_empty and os.path.exists(save_path):
-                LoggerManager.get_logger(__name__).info("already computed --- skipping")
-                results.update(load_pickle(save_path))
-                continue
-
-            dataset_path = self.classifier_to_dataset[classifier_name][dataset_name]
-            date_type = self.datasets_date_type[dataset_name]
-            meta_file_path = self.datasets_meta_path[dataset_name]
-            labels_dict = get_labels_from_meta(dataset_path, self.datasets_vtt[dataset_name],
-                                               test_window[0], test_window[1], date_type,
-                                               meta_file_path, is_azoo_meta=False)
-            print("dataset path and dates", dataset_path, test_window[0], test_window[1], date_type, meta_file_path)
-            samples_by_date_dict = divide_samples_by_date(dataset_path, test_window[0], test_window[1], date_type,
-                                                          time_granularity, time_granularity_value, meta_file_path)
-
-            classifier_class = self.classifiers_classes[classifier_name]
-            classifier_dir = os.path.join(classifier_dir_path, classifier_name, dataset_name)
-            classifier_dir = make_file_path(classifier_dir, training_window[0], training_window[1])
-            classifier = classifier_class(classifier_dir)
-            classifier.load()
-
-            time_aware_evaluation_results = classifier.evaluate_time_aware(
-                dataset_path, labels_dict, samples_by_date_dict
+        summary = {}
+        for classifier_name, dataset_name in self._registered_pairs():
+            splits = self.evaluate_classifier(
+                classifier_name, classifiers_dir_path, dataset_name,
+                start_date, end_date, time_granularity,
+                time_granularity_value, training_window, test_window,
+                os.path.join(results_save_dir, classifier_name),
             )
-            dump_pickle(save_path, time_aware_evaluation_results)
-            results.update(time_aware_evaluation_results)
+            auts = [aut(results, "f1") for results in splits]
+            mean, std = average_aut(splits, "f1")
+            print(f"Classifier: {classifier_name} - Dataset: {dataset_name}"
+                  f" - [{start_date}-{end_date}] A-AUT {mean} ({std})")
+            summary[classifier_name, dataset_name] = (auts, mean, std)
+        return summary
+
+    def evaluate_classifier(
+        self,
+        classifier_name: str, classifier_dir_path: str, dataset_name: str,
+        start_date: datetime.date, end_date: datetime.date,
+        time_granularity: str, time_granularity_value: int,
+        train_window_length: int, test_window_length: int,
+        output_dir: str, skip_if_non_empty: bool = True,
+    ) -> list[Results]:
+        """
+        Evaluate the models of one classifier and dataset.
+
+        :return: the results of each train/test split.
+        """
+        arguments = (
+            start_date, end_date, train_window_length, test_window_length,
+            time_granularity, time_granularity_value,
+        )
+        model_root = os.path.join(
+            classifier_dir_path, classifier_name, dataset_name
+        )
+        splits = []
+        for train, test in zip(training_slice_iterator(*arguments),
+                               test_slice_iterator(*arguments)):
+            save_dir = make_file_path(
+                os.path.join(output_dir, dataset_name), *test
+            )
+            splits.append(self._load_or_evaluate(
+                classifier_name, dataset_name,
+                make_file_path(model_root, *train), test,
+                (time_granularity, time_granularity_value),
+                save_dir, skip_if_non_empty,
+            ))
+        return splits
+
+    def _load_or_evaluate(
+        self,
+        classifier_name: str,
+        dataset_name: str,
+        model_dir: str,
+        window: Window,
+        granularity: tuple[str, int],
+        save_dir: str,
+        skip_if_non_empty: bool,
+    ) -> Results:
+        os.makedirs(save_dir, exist_ok=True)
+        save_path = os.path.join(save_dir, "time_aware_evaluations.pickle")
+        if skip_if_non_empty and os.path.exists(save_path):
+            return load_pickle(save_path)
+        results = self._evaluate_window(
+            classifier_name, dataset_name, model_dir, window, granularity
+        )
+        dump_pickle(save_path, results)
         return results
+
+    def _evaluate_window(
+        self,
+        classifier_name: str,
+        dataset_name: str,
+        model_dir: str,
+        window: Window,
+        granularity: tuple[str, int],
+    ) -> Results:
+        path = self.classifier_to_dataset[classifier_name][dataset_name]
+        date_type = self.datasets_date_type[dataset_name]
+        meta_path = self.datasets_meta_path[dataset_name]
+        labels = get_labels_from_meta(
+            path, self.datasets_vtt[dataset_name], *window,
+            date_type, meta_path, is_azoo_meta=False,
+        )
+        samples = divide_samples_by_date(
+            path, *window, date_type, *granularity, meta_path
+        )
+        classifier = self.classifiers_classes[classifier_name](model_dir)
+        classifier.load()
+        return classifier.evaluate_time_aware(path, labels, samples)
+
+    def _registered_pairs(self) -> list[tuple[str, str]]:
+        return [
+            (classifier, dataset)
+            for classifier in sorted(self.classifiers_classes)
+            for dataset in sorted(self.classifier_to_dataset[classifier])
+        ]
+
+    def _check_dataset(self, dataset_name: str) -> None:
+        if dataset_name not in self.datasets:
+            raise KeyError(
+                f"Dataset {dataset_name} not registered, "
+                "call register_dataset first"
+            )

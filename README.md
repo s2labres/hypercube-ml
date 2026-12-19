@@ -165,18 +165,19 @@ from hypercube.stas.sampler import STASSampler
 stas_sampler = STASSampler("path_to_your_population_descriptor_file", 
                            sample_hash_type="custom_hash_key", 
                            timestamp_type="custom_timestamp_key",
-                           detections_key="custom_detection_key", vtt=5)
+                           detections_key="custom_detection_key", vtt=2, seed=1)
 
-dataset_start_date, dataset_end_date = datetime.date(2021, 1, 1), datetime.date(2023, 1, 1)
-new_dataset_hash_list = stas_sampler.sample_dataset(dataset_start_date, dataset_end_date, time_granularity="monthly",
-                                                    time_granularity_value=1, malware_percentage=0.1)
+dataset_start_date, dataset_end_date = datetime.date(2021, 1, 1), datetime.date(2023, 12, 31)
+new_dataset_hash_list = stas_sampler.sample_dataset(dataset_start_date, dataset_end_date, malware_percentage=0.1)
 ```
+
+Both dates are included. By default the whole period is sampled at once, as for Table VII of the paper. To sample each
+window separately, pass `time_granularity` (`"daily"`, `"weekly"`, `"monthly"` or `"yearly"`) and, optionally,
+`time_granularity_value`.
 
 ### Reproduce paper results
 
 To reproduce the results in the original paper, refer to `experiments/reproduce_results.md`.
-
-*The code and data for the experiments on VTT and App Market is not yet available but will be soon released.*
 
 ## 📧 Contact
 
