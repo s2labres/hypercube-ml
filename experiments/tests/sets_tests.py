@@ -1,6 +1,7 @@
 import json
 import os
 import unittest
+from unittest.mock import patch
 
 from experiments import make_meta, sets_evaluation
 from experiments.common import load_meta, save_json
@@ -50,8 +51,11 @@ class SetEvaluationTests(TemporaryDirectoryTest):
         sampled = self.write_set([2014, 2015])
         arguments = self.write_manifest({"transcendent/2": [sampled]})
 
-        vtt_evaluate.main(arguments)
+        with patch.object(vtt_evaluate, "evaluate_set",
+                          wraps=vtt_evaluate.evaluate_set) as evaluate_mock:
+            vtt_evaluate.main(arguments + ["--published"])
 
+        self.assertEqual(evaluate_mock.call_args.args[-1]["hcc_epochs"], 20)
         entry = self.read_output("aut_DrebinSVM.json")["transcendent/2"]
         self.assertEqual(len(entry["f1"]), 12)
         self.assertGreater(entry["aut"], 0.9)

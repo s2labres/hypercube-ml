@@ -1,3 +1,4 @@
+import argparse
 import os
 from typing import Optional
 
@@ -46,6 +47,19 @@ def summarise(runs: list[dict]) -> dict:
     }
 
 
+def parse_arguments(argv: Optional[list[str]]) -> argparse.Namespace:
+    """
+    :return: the arguments of the VTT experiment.
+    """
+    parser = make_parser("evaluation_results/vtt")
+    parser.add_argument("--date-type",
+                        help="Overrides the date key of every meta.")
+    parser.add_argument("--output-dir", default="experiment_outputs/vtt")
+    parser.add_argument("--published", action="store_true",
+                        help="Train HCC for 20 epochs as in the paper run.")
+    return parser.parse_args(argv)
+
+
 def main(argv: Optional[list[str]] = None) -> None:
     """
     Evaluate the VTT experiment and plot Figure 6.
@@ -53,11 +67,7 @@ def main(argv: Optional[list[str]] = None) -> None:
     Manifest labels are dataset/VTT, e.g. "apigraph/2". Sampled datasets are
     labelled with vtt detections of at least the VTT of their label.
     """
-    parser = make_parser("evaluation_results/vtt")
-    parser.add_argument("--date-type",
-                        help="Overrides the date key of every meta.")
-    parser.add_argument("--output-dir", default="experiment_outputs/vtt")
-    args = parser.parse_args(argv)
+    args = parse_arguments(argv)
     manifest = load_manifest(args.manifest)
     for classifier in args.classifiers:
         figures: dict = {}
@@ -67,7 +77,8 @@ def main(argv: Optional[list[str]] = None) -> None:
             runs = []
             for index, sampled in enumerate(sets):
                 settings = {
-                    "vtt": int(vtt), "hcc_epochs": None,
+                    "vtt": int(vtt),
+                    "hcc_epochs": 20 if args.published else None,
                     "date_type": (args.date_type
                                   or date_type_of(sampled[1], dataset))}
                 runs.append(evaluate_set(

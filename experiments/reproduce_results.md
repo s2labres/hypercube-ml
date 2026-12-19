@@ -2,7 +2,16 @@
 
 The experiments are very data intensive. Run every command from the root of
 the repository, in a Python 3.12 environment with the package installed
-(`pip install .`).
+(`pip install .`). Installing fetches the
+[detector library](https://github.com/s2labres/android_malware_detectors) from
+GitHub over SSH, so you need an SSH key registered with GitHub.
+
+The experiments need about 90 GB of disk. The paper reports up to 70 GB of
+memory to train MalScan. With DrebinSVM alone, Table VI takes about an hour,
+and Figure 6 and Table VII one to two hours each. The other classifiers take
+longer. Tables II and III run on a single core and can take hours.
+
+Figure 8 summarises a manual literature survey, so no code reproduces it.
 
 Where a paper value differs from what the code does by default, `--published`
 restores what was done for the paper.
@@ -21,8 +30,14 @@ The archive holds the datasets of the paper, so no sampling is needed. The
 sampling scripts are listed in the last section; do not run them on top of the
 downloaded data, as some overwrite it.
 
-Table V also needs the full AndroZoo list, `latest_with-added-date.csv`, which
-is not in the archive. Get it from AndroZoo and place it in `data/`.
+Table V and the sampling of new datasets also need the full AndroZoo list,
+which is not in the archive. Download
+[latest_with-added-date.csv.gz](https://androzoo.uni.lu/static/lists/latest_with-added-date.csv.gz)
+(described in the [AndroZoo documentation](https://androzoo.uni.lu/api_doc)),
+decompress it and place `latest_with-added-date.csv` in `data/`. AndroZoo updates this list daily and
+VirusTotal results change over time, so tables computed from it and newly
+sampled datasets will differ slightly from those of the paper. The datasets
+used in the paper are in the archive.
 
 To check that the code runs without the real data, generate a synthetic data
 directory. Its results mean nothing.
@@ -67,7 +82,7 @@ positive rate, so results computed by earlier versions must be recomputed.
 Table V:
 `python -m experiments.markets.table_5_generator`
 
-Table VI:
+Table VI (the script averages five runs, the paper reports three):
 
 `python -m experiments.markets.evaluate_all_scenarios DrebinSVM DeepDrebin HCC RAMDA MalScan --azoo-csv data/app_markets/androzoo_subset.csv`
 
@@ -81,6 +96,8 @@ trains HCC for 5 epochs instead of 40.
 
 Figure 6:
 `python -m experiments.vtt.evaluate data/vtt/manifest.json`
+
+`--published` trains HCC for 20 epochs instead of 40.
 
 ### Dataset size (Section VIII)
 
