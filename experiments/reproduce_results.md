@@ -44,6 +44,18 @@ directory. Its results mean nothing.
 
 `python -m experiments.mock_data mock/data`
 
+### Running several experiments at once
+
+`python -m experiments.run_all_experiments` runs everything on the data
+archive. Name experiments to run only those, for example:
+
+`python -m experiments.run_all_experiments markets vtt --classifiers DrebinSVM`
+
+`--help` lists the experiments, `--dry-run` prints the commands without running
+them and `--published` uses the settings of the paper. The output of each step
+is saved in `experiment_outputs/logs`. Saved models and results are reused, so
+delete `trained_models` and `evaluation_results` to compute everything again.
+
 ### Timestamps (Section IV)
 
 Figure 3:
